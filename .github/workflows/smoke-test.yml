@@ -1,0 +1,176 @@
+# PDOF smoke-test -- MANUAL, dispatch-only guest-session smoke test.
+#
+# This workflow proves (once its Phase 3/4 contracts land) that the
+# build-all kernel+rootfs artifacts boot a Wayland session headlessly:
+# sway pixman + wayvnc, grepping for the PDOF_COMPOSITOR marker. It is a
+# SKELETON until the guest agent (Phase 3/4) defines:
+#   TODO(guest-contract): exact names/paths for
+#     - the probe/session initrd artifact (build-all rootfs job uploads
+#       `probe-initrd` IF the builder emits initrd.img -- see build-all.yml)
+#     - how the guest session is invoked headlessly (which init target,
+#       cmdline tokens, env e.g. WLR_BACKENDS=headless WLR_RENDERER=pixman)
+#     - the PDOF_COMPOSITOR marker line the guest prints (exact spelling)
+#     - whether sway/wayvnc are in the rootfs at all in v1 (PLAN Phase 4:
+#       compositor path is VKMS/Hyprland first, sway+pixman is the D5
+#       fallback proof -- if sway is not shipped, replace this step with
+#       the Hyprland/vkms evidence steps, do not fake sway evidence)
+#     - how the session powers off (clean exit vs timeout-kill verdict)
+# Until then every TODO step below fails EXPLICITLY if its contract input
+# is absent. Nothing here fabricates a pass.
+#
+# Artifact source: the latest SUCCESSFUL build-all run (any branch -- pass
+# `branch` input to pin one). Fetching uses the preinstalled `gh` CLI +
+# GITHUB_TOKEN rather than a third-party download action, so there is no
+# extra action pin to audit. Failure to find a successful run is a hard
+# error with the search recorded in the step summary.
+#
+# Boot path TODO: build-all's smoke-kernel boots libuml-4k.so DIRECTLY on
+# the host (no supervisor). This workflow's intended boot is the real
+# chain -- launcher -> supervisor (libpodroid-uml.so + QEMU router) ->
+# kernel -- because only that path provides the vec0 transport/DNS the
+# probe's net leg and a networked guest session need. Whether those
+# Android-target binaries exec on this glibc arm64 host is VERIFY (same
+# caveat as build-all smoke-kernel). The boot step below currently does
+# the direct-host boot as a placeholder and says so in its output.
+name: smoke-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch of the successful build-all run to reuse (blank = default branch)"
+        required: false
+        type: string
+        default: ""
+      boot_timeout_seconds:
+        description: "Guest boot timeout"
+        required: false
+        type: number
+        default: 180
+
+permissions:
+  contents: read
+  actions: read # gh run download of the donor build-all run
+
+jobs:
+  smoke:
+    name: guest session smoke (sway pixman + wayvnc, headless)
+    runs-on: ubuntu-24.04-arm # VERIFY label, same caveat as build-all.yml
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find latest successful build-all run
+        id: donor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH_INPUT: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          args=(--workflow=build-all.yml --status=success --limit=1)
+          [ -n "${BRANCH_INPUT}" ] && args+=(--branch "${BRANCH_INPUT}")
+          run_id="$(gh run list "${args[@]}" --json databaseId --jq '.[0].databaseId // empty')"
+          if [ -z "$run_id" ]; then
+            echo "::error title=No successful build-all run::no successful build-all.yml run found (branch: ${BRANCH_INPUT:-default}). Run build-all successfully first; this workflow never builds its own kernel/rootfs substitutes for the donor artifacts."
+            echo "## donor: none found" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "donor run: ${run_id} (https://github.com/${{ github.repository }}/actions/runs/${run_id})"
+          echo "## donor build-all run: ${run_id}" >> "$GITHUB_STEP_SUMMARY"
+          echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Download donor artifacts (uml-native-libs, pdof-rootfs)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/uml-native-libs" "${RUNNER_TEMP}/rootfs"
+          gh run download "${{ steps.donor.outputs.run_id }}" \
+            -n uml-native-libs -D "${RUNNER_TEMP}/uml-native-libs"
+          gh run download "${{ steps.donor.outputs.run_id }}" \
+            -n pdof-rootfs -D "${RUNNER_TEMP}/rootfs" \
+            || { echo "::error::donor run has no pdof-rootfs artifact (rootfs job may not have succeeded/emitted outputs yet)"; exit 1; }
+          ls -lh "${RUNNER_TEMP}/uml-native-libs" "${RUNNER_TEMP}/rootfs"
+
+      # TODO(guest-contract): probe/session initrd. Searches the donor
+      # `probe-initrd` artifact first (rootfs job uploads it iff the
+      # builder emits initrd.img), then repo candidate paths (same list
+      # as build-all smoke-kernel). Absent everywhere = hard fail.
+      - name: Obtain session initrd (donor artifact or repo path)
+        id: initrd
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh run download "${{ steps.donor.outputs.run_id }}" \
+               -n probe-initrd -D "${RUNNER_TEMP}/initrd" 2>/dev/null \
+             && [ -f "${RUNNER_TEMP}/initrd/initrd.img" ]; then
+            echo "path=${RUNNER_TEMP}/initrd/initrd.img" >> "$GITHUB_OUTPUT"
+            echo "initrd source: donor probe-initrd artifact"
+            exit 0
+          fi
+          for c in initrd.img guest/initrd.img guest/build/initrd.img app/src/main/assets/initrd.img build/initrd.img; do
+            if [ -f "$c" ]; then
+              echo "path=${c}" >> "$GITHUB_OUTPUT"
+              echo "initrd source: repo path ${c}"
+              exit 0
+            fi
+          done
+          echo "::error title=Session initrd not found::no probe-initrd artifact on donor run ${{ steps.donor.outputs.run_id }} and no repo candidate exists. TODO(guest-contract): Phase 3 builder must emit initrd.img (or the rootfs job must upload it under that name)."
+          exit 1
+
+      # TODO(guest-contract): real boot. Placeholder = direct host boot of
+      # libuml-4k.so with the rootfs as ubd1r (read-only squashfs) + a
+      # scratch ubd0, mirroring build-all smoke-kernel's direct boot, PLUS
+      # the session cmdline/env the guest agent defines. The supervisor
+      # chain (launcher->supervisor+QEMU router) replaces this once the
+      # guest contract says how the Android binaries run on a glibc host.
+      # Until the guest prints PDOF_COMPOSITOR, this step FAILS if the
+      # marker is absent -- by design.
+      - name: Boot guest session (direct host boot -- placeholder, see TODO)
+        run: |
+          set -uo pipefail
+          work="${RUNNER_TEMP}/smoke"
+          mkdir -p "$work/home" "$work/tmp"
+          truncate -s 256M "$work/scratch.img"
+          export HOME="$work/home" TMPDIR="$work/tmp"
+          timeout -k 10s "${{ inputs.boot_timeout_seconds }}s" \
+            "${RUNNER_TEMP}/uml-native-libs/libuml-4k.so" \
+            mem=1024M ncpus=2 umid=pdof-session-smoke \
+            initrd="${{ steps.initrd.outputs.path }}" \
+            ubd0="$work/scratch.img" \
+            ubd1r="${RUNNER_TEMP}/rootfs/pdof-rootfs.squashfs" \
+            podroid.backend=uml \
+            con0=fd:0,fd:1 ssl0=fd:0,fd:1 \
+            </dev/null >smoke-console.log 2>&1
+          rc=$?
+          echo "kernel exit: rc=${rc} (timeout expected if the guest session does not self-poweroff)"
+          tail -n 80 smoke-console.log || true
+          if grep -qE 'PDOF_COMPOSITOR: (PASS|READY|OK)' smoke-console.log; then
+            echo "::notice title=Session marker::$(grep -E 'PDOF_COMPOSITOR:.*' smoke-console.log | head -n1)"
+            echo "## compositor smoke: PASS" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::error title=No compositor marker::console log contains no 'PDOF_COMPOSITOR: PASS|READY|OK' line. TODO(guest-contract): guest session (sway pixman + wayvnc headless if sway is shipped; Hyprland/VKMS otherwise) must print this marker. See smoke-kernel-console artifact for how far boot got."
+          echo "## compositor smoke: FAIL (no PDOF_COMPOSITOR marker)" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Collect diagnostics bundle (host-side helper)
+        if: always()
+        continue-on-error: true
+        run: |
+          bash .github/scripts/export-diagnostics.sh \
+            --console-log smoke-console.log \
+            --out "${RUNNER_TEMP}/pdof-diagnostics.tar.gz" || true
+
+      - name: Upload console log + diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-console
+          path: |
+            smoke-console.log
+            ${{ runner.temp }}/pdof-diagnostics.tar.gz
+          if-no-files-found: warn
+          retention-days: 30

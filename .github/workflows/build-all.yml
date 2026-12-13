@@ -1,0 +1,635 @@
+# PDOF build-all -- the single CI pipeline (DECISIONS.md D8: CI-first).
+#
+# DESIGN DECISION (one workflow, not build-kernel.yml + build-apk.yml):
+# a separate APK workflow would have to resolve "the kernel artifacts from
+# a previous build-kernel run on the same SHA" via workflow_run/artifact
+# plumbing -- same-SHA matching, artifact expiry, and PR-fork edge cases
+# are exactly where such setups silently test stale native libs. One
+# workflow with a needs: graph shares artifacts inside a single run, so
+# the APK provably contains the kernels built minutes earlier, and a
+# broken upstream job visibly blocks downstream jobs. Tradeoff: kernel,
+# rootfs and APK failures share one run page / one concurrency group, and
+# there is no way to re-run only the APK job without re-running its
+# kernel dependency. Accepted for v1; split later only with evidence.
+#
+# Pipeline: kernel -> smoke-kernel ; rootfs (parallel, no needs) ;
+# kernel -> apk ; [kernel+rootfs+apk] -> release-assets (tag v* only).
+#
+# Runner labels: arm64 jobs use `ubuntu-24.04-arm` (GitHub arm64 hosted
+# runner). VERIFY at first run: if the label is unavailable/renamed the
+# job queues forever instead of failing -- there is deliberately NO silent
+# fallback to an x86 runner + QEMU binfmt, because emulating the kernel
+# and QEMU-router builds under qemu-user is far too slow (likely timeout)
+# and would change what smoke-kernel proves. Fix = change runs-on after
+# seeing the queue, per D8 "pick by CI evidence, not preference".
+#
+# Signing/secrets: debug signing only (AGP default debug keystore, no
+# keystore secrets anywhere in this file). The only credential used is the
+# automatic GITHUB_TOKEN (release-assets job, contents: write).
+# ALARM_BASE_SHA256 is a non-secret repo *variable* (Settings > Variables),
+# never a literal in this file and never invented here.
+name: build-all
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# Downstream jobs escalate their own permissions (release-assets only).
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  kernel:
+    name: kernel (UML 4K/16K + supervisor + QEMU router)
+    runs-on: ubuntu-24.04-arm # VERIFY label, see header
+    timeout-minutes: 240 # kernel x2 variants + QEMU cross-build are slow; see step comments
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Preflight (required build inputs must exist)
+        run: |
+          set -euo pipefail
+          for f in build-uml/Dockerfile.uml build-uml/build-uml.sh Dockerfile gradle.properties; do
+            if [ ! -f "$f" ]; then
+              echo "::error title=Missing build input::${f} not found at ${{ github.sha }}. Phase 1 (Podroid fork import) must land build-uml/, the root Dockerfile and gradle.properties before this workflow can build anything."
+              exit 1
+            fi
+          done
+
+      - name: Record pins (gradle.properties)
+        id: pins
+        run: |
+          set -euo pipefail
+          uml_commit="$(grep -E '^podroidUmlKernelCommit=' gradle.properties | cut -d= -f2)"
+          qemu_ver="$(grep -E '^podroidQemuVersion=' gradle.properties | cut -d= -f2)"
+          [ -n "$uml_commit" ] || { echo "::error::podroidUmlKernelCommit empty in gradle.properties"; exit 1; }
+          [ -n "$qemu_ver" ] || { echo "::error::podroidQemuVersion empty in gradle.properties"; exit 1; }
+          echo "UML_COMMIT=${uml_commit} (build-uml.sh expands the abbreviated pin via git ls-remote and logs the full SHA)"
+          echo "QEMU_VERSION=${qemu_ver}"
+          {
+            echo "uml_commit=${uml_commit}"
+            echo "qemu_version=${qemu_ver}"
+          } >> "$GITHUB_OUTPUT"
+
+      # Dockerfile.uml already runs build-uml.sh inside the uml-builder stage
+      # (RUN UML_COMMIT=... bash build-uml.sh): it builds BOTH page variants
+      # and fails the image build if any critical-options.txt option is
+      # silently demoted. The .config files live inside the builder stage,
+      # so that in-build check is the critical-options gate -- it is not
+      # repeated here (the artifacts stage is `FROM scratch`).
+      # Layer caching: gha cache, mode=max for the QEMU stage below matters
+      # most; VERIFY first-run cache size/behaviour (10 GB cap, eviction).
+      - name: Build UML kernels + stubs + supervisor (Docker)
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/uml-out"
+          docker buildx build --network=host \
+            --build-arg "UML_COMMIT=${{ steps.pins.outputs.uml_commit }}" \
+            --build-context "repo=${{ github.workspace }}" \
+            --target artifacts \
+            --cache-from type=gha --cache-to type=gha,mode=max \
+            --output "type=local,dest=${RUNNER_TEMP}/uml-out" \
+            -f build-uml/Dockerfile.uml build-uml
+          ls -lh "${RUNNER_TEMP}/uml-out"
+
+      # TIME COST: the qemu-builder stage cross-builds glib/pixman/libusb and
+      # QEMU 11.1.2 itself for Android aarch64 -- the long pole of this job
+      # (tens of minutes even on a native arm64 runner; stdlib timeout here
+      # is 240 min for kernel+QEMU combined). Docker layer cache (gha) is
+      # what makes re-runs survivable; a cold cache pays full price.
+      # Target qemu-builder (not the root Dockerfile's `final` stage) so we
+      # do NOT also rebuild the QEMU-guest kernel/initramfs packer stages
+      # PDOF does not ship; artifacts are copied out of /opt/qemu-out.
+      - name: Build QEMU router + bridge + launcher (Docker, qemu-builder stage)
+        run: |
+          set -euo pipefail
+          docker buildx build --network=host \
+            --build-arg "QEMU_VERSION=${{ steps.pins.outputs.qemu_version }}" \
+            --target qemu-builder \
+            --cache-from type=gha --cache-to type=gha,mode=max \
+            --load \
+            -t pdof-qemu-router-builder .
+          docker rm -f pdof-qemu-extract 2>/dev/null || true
+          docker create --name pdof-qemu-extract pdof-qemu-router-builder /bin/true
+          mkdir -p "${RUNNER_TEMP}/qemu-out"
+          for f in libqemu-system-aarch64.so libslirp.so libpodroid-bridge.so libpodroid-launcher.so; do
+            docker cp "pdof-qemu-extract:/opt/qemu-out/${f}" "${RUNNER_TEMP}/qemu-out/${f}"
+          done
+          docker rm pdof-qemu-extract >/dev/null
+          ls -lh "${RUNNER_TEMP}/qemu-out"
+
+      - name: Stage uml-native-libs artifact
+        id: stage
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/uml-native-libs"
+          mkdir -p "$stage"
+          # From Dockerfile.uml artifacts stage (/out): kernels, stubs, supervisor.
+          for f in libuml-4k.so libuml-16k.so libumlstub-4k.so libumlstub-16k.so libpodroid-uml.so; do
+            [ -f "${RUNNER_TEMP}/uml-out/${f}" ] || { echo "::error title=Missing UML artifact::${f} not produced by Dockerfile.uml stage"; exit 1; }
+            cp "${RUNNER_TEMP}/uml-out/${f}" "$stage/${f}"
+          done
+          # From the QEMU qemu-builder stage (router-only use in v1, D1):
+          # libqemu-system-aarch64.so + libslirp.so + bridge, and the
+          # launcher (podroid-launcher.c also lives in this stage).
+          for f in libqemu-system-aarch64.so libslirp.so libpodroid-bridge.so libpodroid-launcher.so; do
+            [ -f "${RUNNER_TEMP}/qemu-out/${f}" ] || { echo "::error title=Missing QEMU artifact::${f} not produced by qemu-builder stage"; exit 1; }
+            cp "${RUNNER_TEMP}/qemu-out/${f}" "$stage/${f}"
+          done
+          echo "## uml-native-libs" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh "$stage" | tee -a "$GITHUB_STEP_SUMMARY"
+          file "$stage"/*.so || true
+
+      - name: Verify 16 KB alignment (all native libs)
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/verify_16kb_align.py "${RUNNER_TEMP}/uml-native-libs"
+
+      - name: Upload uml-native-libs
+        uses: actions/upload-artifact@v4
+        with:
+          name: uml-native-libs
+          path: ${{ runner.temp }}/uml-native-libs/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload UML source tarball (GPL)
+        uses: actions/upload-artifact@v4
+        with:
+          name: uml-source
+          path: ${{ runner.temp }}/uml-out/uml-source-*.tar.zst
+          if-no-files-found: error
+          retention-days: 30
+
+  smoke-kernel:
+    name: smoke-kernel (probe boot on arm64 host)
+    needs: [kernel]
+    runs-on: ubuntu-24.04-arm # VERIFY label (see kernel job header)
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download uml-native-libs
+        uses: actions/download-artifact@v4
+        with:
+          name: uml-native-libs
+          path: ${{ runner.temp }}/uml-native-libs
+
+      # Probe initrd contract (Phase 3 owns the builder -- VERIFY with the
+      # guest agent's answer): this job searches, in order, $PDOF_PROBE_INITRD,
+      # initrd.img, guest/initrd.img, guest/build/initrd.img,
+      # app/src/main/assets/initrd.img, build/initrd.img. Until Phase 3
+      # supplies one (committed, or emitted by the rootfs job -- wiring that
+      # would require smoke-kernel to `needs: rootfs`, deliberately not done
+      # so rootfs failures cannot mask kernel evidence), this step FAILS
+      # clearly. No initrd is ever fabricated here.
+      - name: Locate probe initrd
+        id: initrd
+        run: |
+          set -euo pipefail
+          candidates=()
+          [ -n "${PDOF_PROBE_INITRD:-}" ] && candidates+=("$PDOF_PROBE_INITRD")
+          candidates+=(initrd.img guest/initrd.img guest/build/initrd.img app/src/main/assets/initrd.img build/initrd.img)
+          for c in "${candidates[@]}"; do
+            if [ -f "$c" ]; then
+              echo "found probe initrd: $c"
+              echo "path=${c}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::error title=Probe initrd not found::Searched: ${candidates[*]}. The probe initrd (init-podroid probe mode) is a Phase 3 guest/ artifact; smoke-kernel cannot boot without it and will not fake one. See build-all.yml header TODO."
+          exit 1
+
+      - name: Host-bootability diagnostics (informational)
+        run: |
+          set -uo pipefail
+          file "${RUNNER_TEMP}/uml-native-libs/libuml-4k.so" || true
+          ldd "${RUNNER_TEMP}/uml-native-libs/libuml-4k.so" 2>&1 | head -n 20 || true
+          echo "NOTE: libuml-4k.so is built for Android (bionic harness). If it is dynamically linked against bionic it will NOT exec on this glibc host -- read this output on the first CI run before trusting any boot result. VERIFY."
+
+      # Direct host boot (NOT via the Android supervisor): there is no
+      # supervisor-provided vec0 fd transport, QEMU router, or DNS server on
+      # this path, so the probe's network/DNS leg may legitimately FAIL net
+      # even on a healthy kernel. The marker is the verdict either way --
+      # this step never papers over a FAIL. A supervisor-chain boot on the
+      # host is the smoke-test.yml TODO. Exactly ONE scratch disk (ubd0):
+      # init-podroid probe mode refuses to run if a second ubd exists.
+      - name: Boot probe initrd (timeout 120s, mem=512M)
+        id: boot
+        run: |
+          set -uo pipefail
+          work="${RUNNER_TEMP}/smoke"
+          mkdir -p "$work/home" "$work/tmp"
+          truncate -s 64M "$work/scratch.img"
+          export HOME="$work/home" TMPDIR="$work/tmp"
+          set +e
+          timeout -k 10s 120s \
+            "${RUNNER_TEMP}/uml-native-libs/libuml-4k.so" \
+            mem=512M ncpus=2 umid=pdof-smoke \
+            initrd="${{ steps.initrd.outputs.path }}" \
+            ubd0="$work/scratch.img" \
+            podroid.backend=uml podroid.probe=1 podroid.ncpus=2 podroid.dns=1.1.1.1 \
+            con0=fd:0,fd:1 ssl0=fd:0,fd:1 \
+            </dev/null >smoke-console.log 2>&1
+          rc=$?
+          set -e
+          echo "kernel exit: rc=${rc} (124 = timeout kill; probe does poweroff -f then sleep fallback, so a timeout AFTER a PASS marker is still a PASS)"
+          tail -n 100 smoke-console.log || true
+          # Verdict = marker. Accept the legacy Podroid spelling and the
+          # Phase 3 PDOF rename (PLAN.md allows the rename in lockstep).
+          if grep -qE '(PODROID|PDOF)-PROBE: PASS' smoke-console.log; then
+            echo "::notice title=Probe PASS::$(grep -E '(PODROID|PDOF)-PROBE: PASS' smoke-console.log | head -n1)"
+            echo "## probe: PASS" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error title=Probe failed::no PASS marker in console log (FAIL line: $(grep -E '(PODROID|PDOF)-PROBE: FAIL.*' smoke-console.log | head -n1 || echo 'none -- kernel may not have booted at all'))"
+            echo "## probe: FAIL (see smoke-kernel-console artifact)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          # BUG/WARNING scan: reported, never the verdict (marker decides).
+          bugs="$(grep -cE 'BUG:|WARNING:|Kernel panic|Oops:' smoke-console.log || true)"
+          if [ "$bugs" != "0" ]; then
+            echo "::warning title=Kernel log noise::${bugs} line(s) matched BUG:/WARNING:/panic/Oops in smoke-console.log -- review the smoke-kernel-console artifact"
+            grep -nE 'BUG:|WARNING:|Kernel panic|Oops:' smoke-console.log | head -n 50 || true
+          fi
+
+      # DRM gate (D5): evidence from the SAME boot's log (no second boot).
+      # Prints are the guest probe's job: `PDOF-DRI: card0=Y render=Y`.
+      # Fallback evidence: vkms/vgem binding lines in dmesg. Non-blocking
+      # until Phase 4 proves Hyprland on VKMS -- continue-on-error + WARN,
+      # so the pipeline stays honest without going red over a known-open
+      # question. Tighten (drop continue-on-error) in Phase 4.
+      - name: DRM evidence check (non-blocking)
+        if: always()
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          log=smoke-console.log
+          [ -f "$log" ] || { echo "::warning title=DRM gate inconclusive::no console log from probe boot"; exit 1; }
+          if grep -qE 'PDOF-DRI: card0=Y render=Y' "$log" || grep -qE 'PODROID-DRI: card0=Y render=Y' "$log"; then
+            echo "DRM marker present: $(grep -E '(PDOF|PODROID)-DRI:' "$log" | head -n1)"
+            exit 0
+          fi
+          if grep -qiE '\b(vkms|vgem)\b' "$log"; then
+            echo "::warning title=DRM marker absent::no PDOF-DRI line, but vkms/vgem appears in the log (binding evidence only -- guest does not print the PDOF-DRI marker yet):"
+            grep -inE '\b(vkms|vgem)\b' "$log" | head -n 20 || true
+            exit 0
+          fi
+          echo "::warning title=DRM gate: no evidence::neither a PDOF-DRI marker nor vkms/vgem lines in the probe log. CONFIG_DRM/VKMS/VGEM presence under UML is still open (D5) -- this warning is expected until Phase 2 frags + guest probe lands."
+          exit 1
+
+      - name: Collect diagnostics bundle (host-side helper)
+        if: always()
+        continue-on-error: true
+        run: |
+          bash .github/scripts/export-diagnostics.sh \
+            --console-log smoke-console.log \
+            --out "${RUNNER_TEMP}/pdof-diagnostics.tar.gz" || true
+
+      - name: Upload console log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-kernel-console
+          path: smoke-console.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload diagnostics bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-kernel-diagnostics
+          path: ${{ runner.temp }}/pdof-diagnostics.tar.gz
+          if-no-files-found: warn
+          retention-days: 30
+
+  rootfs:
+    name: rootfs (ALARM squashfs)
+    # Independent of kernel/smoke: runs in parallel (no `needs:`). The
+    # squashfs does not depend on kernel artifacts; only the eventual
+    # boot test does. This job is EXPECTED to fail until Phase 3 lands
+    # guest/build-rootfs.sh with pins filled -- failing clearly (missing
+    # script / missing pin / missing package) is the honest behaviour,
+    # and `continue-on-error` is deliberately NOT set.
+    runs-on: ubuntu-24.04-arm # VERIFY label, see header
+    timeout-minutes: 180
+    steps:
+      - name: Checkout (this repo)
+        uses: actions/checkout@v4
+
+      # Dotfiles pin: dev HEAD verified against the remote at workflow
+      # writing time (full SHA below; the abbreviated form in the task
+      # brief dropped a hex digit -- git rev-parse is checked next step).
+      # `submodules: true` (recursive) inits its submodule(s), incl.
+      # rounded-polygon-qmljs at
+      # dots/.config/quickshell/ii/modules/common/widgets/shapes.
+      - name: Checkout ii-p3drovfx dotfiles (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: P3DROVFX/ii-p3drovfx
+          ref: 1b03ca45602aed1fb3f0e4dd09755cfd5d3b39f7
+          path: third_party/ii-p3drovfx
+          submodules: true
+
+      - name: Verify dotfiles pin + submodule
+        run: |
+          set -euo pipefail
+          head_sha="$(git -C third_party/ii-p3drovfx rev-parse HEAD)"
+          echo "dotfiles at ${head_sha}"
+          [ "$head_sha" = "1b03ca45602aed1fb3f0e4dd09755cfd5d3b39f7" ] \
+            || { echo "::error title=Dotfiles pin drift::expected 1b03ca45602aed1fb3f0e4dd09755cfd5d3b39f7, got ${head_sha}. Update the pin deliberately (DECISIONS.md amendment), not silently."; exit 1; }
+          git -C third_party/ii-p3drovfx submodule status \
+            || { echo "::error::submodule status failed -- rounded-polygon-qmljs (widgets/shapes) may not be initialised"; exit 1; }
+
+      - name: Check guest builder contract exists
+        run: |
+          set -euo pipefail
+          if [ ! -f guest/build-rootfs.sh ]; then
+            echo "::error title=Rootfs builder missing::guest/build-rootfs.sh not found at ${{ github.sha }}. Phase 3 owns this script; this job will stay red (honestly) until it lands. Contract assumed by the steps below: env ALARM_BASE_SHA256 + II_DOTFILES_DIR in, pdof-rootfs.squashfs (+ optional .sha256 / manifest / probe initrd.img) out -- VERIFY against the Phase 3 agent's answer and adjust env names/output search."
+            exit 1
+          fi
+          ls -l guest/build-rootfs.sh
+
+      - name: Install host tools (squashfs/zstd for staging; script may add its own container/pacman--root machinery)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends squashfs-tools zstd curl ca-certificates python3 tar gzip
+
+      # Phase 2 ALARM-availability record. Does NOT use --strict: missing
+      # packages are recorded as cross-build candidates in the manifest,
+      # and the rootfs build step below is what fails loudly if a needed
+      # package cannot be installed. UNKNOWN (no DB reachable) exits 1.
+      - name: Query ALARM armv8 repos for MUST list (cross-build manifest)
+        continue-on-error: true
+        run: |
+          bash .github/scripts/cross-build.sh --out cross-build-manifest.txt || true
+          # Script exit code is intentionally not propagated here (see
+          # comment above); the manifest itself records FOUND/MISSING/
+          # UNKNOWN per package and is uploaded unconditionally below.
+
+      - name: Upload cross-build manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-build-manifest
+          path: cross-build-manifest.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      # ALARM build on Ubuntu arm64: whether guest/build-rootfs.sh uses an
+      # archlinuxarm container, pacman --root against ALARM repos, or a
+      # pinned base tarball is the Phase 3 script's business -- CI only
+      # guarantees a native arm64 host, sudo, and the env contract.
+      # ALARM_BASE_SHA256 comes from the repo VARIABLE of that name
+      # (non-secret pin set by a maintainer). If unset, we warn and let
+      # the guest script fail clearly; no SHA is invented in this file.
+      - name: Build ALARM rootfs (guest/build-rootfs.sh)
+        env:
+          ALARM_BASE_SHA256: ${{ vars.ALARM_BASE_SHA256 }}
+          II_DOTFILES_DIR: ${{ github.workspace }}/third_party/ii-p3drovfx
+        run: |
+          set -euo pipefail
+          if [ -z "${ALARM_BASE_SHA256:-}" ]; then
+            echo "::warning title=ALARM_BASE_SHA256 unset::repo variable ALARM_BASE_SHA256 is empty. Proceeding: guest/build-rootfs.sh must fail clearly on the missing pin (D3: pin the exact tarball + sha256). Set the variable in repo Settings > Secrets and variables > Variables."
+          fi
+          bash guest/build-rootfs.sh
+
+      # Output staging: search (excluding the dotfiles checkout, which
+      # contains unrelated .squashfs/.img names) for the builder's
+      # products. If the builder wrote them somewhere unexpected this
+      # step fails listing what it found -- adjust the search then, with
+      # the Phase 3 contract in hand, instead of guessing here forever.
+      - name: Stage rootfs outputs
+        id: stage
+        run: |
+          set -euo pipefail
+          stage="${RUNNER_TEMP}/pdof-rootfs-stage"
+          mkdir -p "$stage"
+          squash="$(find . -name 'pdof-rootfs.squashfs' -not -path './third_party/*' -not -path './.git/*' | head -n1)"
+          if [ -z "$squash" ]; then
+            echo "::error title=Squashfs not found::no pdof-rootfs.squashfs outside third_party/. Found instead:"
+            find . -name '*.squashfs' -not -path './third_party/*' -not -path './.git/*' || true
+            exit 1
+          fi
+          echo "builder squashfs: $squash"
+          cp "$squash" "$stage/pdof-rootfs.squashfs"
+          if [ -f "${squash}.sha256" ]; then
+            cp "${squash}.sha256" "$stage/pdof-rootfs.squashfs.sha256"
+            echo "using builder-provided .sha256"
+          else
+            (cd "$stage" && sha256sum pdof-rootfs.squashfs > pdof-rootfs.squashfs.sha256)
+            echo "::notice::builder provided no .sha256 -- generated one from the artifact itself (hash of the bytes, not an invented pin)"
+          fi
+          manifest=""
+          for pat in '*rootfs-manifest*' '*package-manifest*' '*pacman-manifest*'; do
+            manifest="$(find . -name "$pat" -not -path './third_party/*' -not -path './.git/*' -type f | head -n1)"
+            [ -n "$manifest" ] && break
+          done
+          if [ -z "$manifest" ]; then
+            echo "::error title=Rootfs manifest missing::builder emitted no *manifest* file (package manifest is a Phase 3 acceptance item). Refusing to publish a squashfs without its manifest."
+            exit 1
+          fi
+          cp "$manifest" "$stage/rootfs-manifest.txt"
+          [ -f cross-build-manifest.txt ] && cp cross-build-manifest.txt "$stage/cross-build-manifest.txt" || true
+          # Probe initrd, if the builder emits one, becomes the
+          # `probe-initrd` artifact smoke-test.yml consumes. Conditional
+          # upload below: absence is fine here (smoke-kernel searches the
+          # repo path), presence must be captured while it exists.
+          initrd="$(find . -name 'initrd.img' -not -path './third_party/*' -not -path './.git/*' | head -n1)"
+          if [ -n "$initrd" ]; then
+            cp "$initrd" "$stage/initrd.img"
+            echo "found builder initrd: $initrd"
+            echo "has_initrd=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_initrd=false" >> "$GITHUB_OUTPUT"
+          fi
+          ls -lh "$stage" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat "$stage/pdof-rootfs.squashfs.sha256"
+
+      - name: Upload probe initrd (if builder emitted one)
+        if: steps.stage.outputs.has_initrd == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-initrd
+          path: ${{ runner.temp }}/pdof-rootfs-stage/initrd.img
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload pdof-rootfs
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdof-rootfs
+          path: |
+            ${{ runner.temp }}/pdof-rootfs-stage/pdof-rootfs.squashfs
+            ${{ runner.temp }}/pdof-rootfs-stage/pdof-rootfs.squashfs.sha256
+            ${{ runner.temp }}/pdof-rootfs-stage/rootfs-manifest.txt
+            ${{ runner.temp }}/pdof-rootfs-stage/cross-build-manifest.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  apk:
+    name: apk (unit tests + assembleDebug)
+    needs: [kernel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # jniLibs native binaries are CI-built artifacts (kernel job), never
+      # committed. This download lands them exactly where Gradle packages
+      # them: app/src/main/jniLibs/arm64-v8a/ (D6 layout).
+      - name: Download uml-native-libs into jniLibs
+        uses: actions/download-artifact@v4
+        with:
+          name: uml-native-libs
+          path: app/src/main/jniLibs/arm64-v8a
+
+      - name: Verify native artifact contract
+        run: |
+          set -euo pipefail
+          missing=0
+          for f in libuml-4k.so libuml-16k.so libumlstub-4k.so libumlstub-16k.so \
+                   libpodroid-uml.so libpodroid-launcher.so libqemu-system-aarch64.so \
+                   libslirp.so libpodroid-bridge.so; do
+            if [ ! -f "app/src/main/jniLibs/arm64-v8a/${f}" ]; then
+              echo "::error title=Missing jniLib::$f not in app/src/main/jniLibs/arm64-v8a/ after artifact download -- kernel job contract broken"
+              missing=1
+            fi
+          done
+          [ "$missing" = 0 ] || exit 1
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+
+      - name: Set up JDK 17 (temurin) + Gradle cache
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      # ubuntu-24.04 hosted images preinstall an Android SDK, but the
+      # android-36 platform compileSdk 36 needs may not be in the image
+      # version on a given day. Best-effort install; Gradle remains the
+      # authority (it fails clearly if the SDK/platform is absent).
+      # VERIFY on first run and pin/bump deliberately afterwards.
+      - name: Ensure Android SDK platform 36 (best effort)
+        run: |
+          set -uo pipefail
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "::warning::ANDROID_HOME unset on this runner image"; exit 0
+          fi
+          if [ -d "${ANDROID_HOME}/platforms/android-36" ]; then
+            echo "platforms/android-36 already installed"; exit 0
+          fi
+          sdkman="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkman" ]; then
+            echo "::warning::sdkmanager not found at ${sdkman}; relying on Gradle to report the missing SDK clearly"; exit 0
+          fi
+          yes | "$sdkman" --licenses >/dev/null 2>&1 || true
+          "$sdkman" "platforms;android-36" "build-tools;36.0.0" \
+            || echo "::warning::sdkmanager install of android-36 failed; Gradle will report the missing SDK platform"
+
+      # Debug signing only: assembleDebug uses AGP's auto-generated debug
+      # keystore. No keystore files or signing secrets exist in this repo
+      # or workflow, by design (D2: PDOF release key is a later, separate
+      # secrets decision; never Podroid's key).
+      - name: Unit tests + assembleDebug
+        run: |
+          set -euo pipefail
+          if [ ! -x ./gradlew ]; then
+            echo "::error title=Gradle wrapper missing::./gradlew not found at ${{ github.sha }}. Phase 1 (Podroid fork import, Gradle wrapper 9.3.1 / AGP 9.1.0) must land before the APK job can run."
+            exit 1
+          fi
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+
+      - name: Verify 16 KB alignment (jniLibs + APK contents)
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/verify_16kb_align.py app/src/main/jniLibs/arm64-v8a
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          [ -f "$apk" ] || { echo "::error::APK not found at ${apk} after assembleDebug"; exit 1; }
+          rm -rf "${RUNNER_TEMP}/apk-libs" && mkdir -p "${RUNNER_TEMP}/apk-libs"
+          python3 -m zipfile -e "$apk" "${RUNNER_TEMP}/apk-libs"
+          if [ -d "${RUNNER_TEMP}/apk-libs/lib/arm64-v8a" ]; then
+            python3 .github/scripts/verify_16kb_align.py "${RUNNER_TEMP}/apk-libs/lib/arm64-v8a"
+          else
+            echo "::error::no lib/arm64-v8a/ inside the APK -- native libs (incl. Gradle-built libtermux.so) missing from packaging"
+            exit 1
+          fi
+
+      - name: Upload app-debug.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  release-assets:
+    name: release assets (tag only)
+    needs: [kernel, rootfs, apk]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the GitHub Release and upload assets
+    steps:
+      - name: Download uml-native-libs
+        uses: actions/download-artifact@v4
+        with:
+          name: uml-native-libs
+          path: release/uml-native-libs
+
+      - name: Download pdof-rootfs
+        uses: actions/download-artifact@v4
+        with:
+          name: pdof-rootfs
+          path: release/rootfs
+
+      - name: Download app-debug-apk
+        uses: actions/download-artifact@v4
+        with:
+          name: app-debug-apk
+          path: release/apk
+
+      - name: Assemble release assets + SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp release/apk/app-debug.apk dist/
+          cp release/rootfs/pdof-rootfs.squashfs dist/
+          cp release/rootfs/pdof-rootfs.squashfs.sha256 dist/ 2>/dev/null || true
+          cp release/rootfs/rootfs-manifest.txt dist/ 2>/dev/null || true
+          cp release/rootfs/cross-build-manifest.txt dist/ 2>/dev/null || true
+          tar -czf dist/uml-native-libs.tar.gz -C release/uml-native-libs .
+          (cd dist && sha256sum app-debug.apk pdof-rootfs.squashfs uml-native-libs.tar.gz > SHA256SUMS.txt)
+          ls -lh dist && cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            PDOF ${{ github.ref_name }} -- CI-built assets (debug-signed APK).
+
+            Tuple: APK (this tag) + uml-native-libs.tar.gz (UML 4K/16K kernels,
+            stubs, supervisor, QEMU router -- version-locked to the APK) +
+            pdof-rootfs.squashfs (ALARM rootfs, versioned independently; see
+            rootfs-manifest.txt / cross-build-manifest.txt). Verify downloads
+            against SHA256SUMS.txt. The APK is DEBUG-signed (sideload only).
