@@ -88,7 +88,7 @@ build_variant() {
   cp "$art/stub_exe_bionic" "$OUT/libpdof-stub-$name.so"
   "$STRIP" "$OUT/libpdof-uml-$name.so" "$OUT/libpdof-stub-$name.so"
   python3 "$REPO/scripts/raise-stub-align.py" "$OUT/libpdof-stub-$name.so"
-  cp "$obj/.config" "$DIST/config-$name"
+  cp "$obj/.config" "$DIST/config-$name.config"
 }
 
 build_variant 4k page4k.config CONFIG_PAGE_SIZE_4KB
