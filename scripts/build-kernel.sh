@@ -58,9 +58,11 @@ for p in hostfs-confine memfd-physmem; do
   fi
 done
 
-# The upstream harness owns the base config (docker.config + smp.config) and
-# the bionic link. PDOF adds its fragments through EXTRA_CONFIG.
-BASE="$TREE/config/docker.config $TREE/config/smp.config"
+# The upstream harness owns the base config (tools/um-arm64/config/docker.config
+# + smp.config) and the bionic link. PDOF adds its fragments through EXTRA_CONFIG.
+UML_CFG="$TREE/tools/um-arm64/config"
+BASE="$UML_CFG/docker.config $UML_CFG/smp.config"
+[ -f "$UML_CFG/docker.config" ] || die "no base config at $UML_CFG (did the tree layout change?)"
 EXTRA="$REPO/kernel/pdof-base.config $REPO/kernel/pdof-drm.config"
 
 build_variant() {
@@ -89,8 +91,8 @@ build_variant() {
   cp "$obj/.config" "$DIST/config-$name"
 }
 
-build_variant 4k page4k.config CONFIG_ARM64_4K_PAGES
-build_variant 16k page16k.config CONFIG_ARM64_16K_PAGES
+build_variant 4k page4k.config CONFIG_PAGE_SIZE_4KB
+build_variant 16k page16k.config CONFIG_PAGE_SIZE_16KB
 
 log "Building native helpers"
 CFLAGS_COMMON=(--target=aarch64-linux-android26 -O2 -Wall -Wextra -static

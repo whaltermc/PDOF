@@ -81,6 +81,14 @@ rm -f "$ROOT/etc/resolv.conf"
 printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' \
   > "$ROOT/etc/resolv.conf"
 
+# pacman's free-space check cannot resolve the mount point of a chroot on the
+# runner's overlay, and reports "not enough free disk space" with a correct
+# disk. The image is built from a directory, so the check has nothing to add.
+if [ -f "$ROOT/etc/pacman.conf" ]; then
+  sed -i 's/^CheckSpace/#CheckSpace/' "$ROOT/etc/pacman.conf"
+fi
+df -h / "$ROOT" || true
+
 chroot_run() {
   chroot "$ROOT" /usr/bin/env -i \
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

@@ -21,7 +21,16 @@ jobs:
         env:
           DOCKER_BUILDKIT: 1
         run: |
-          docker build --progress=plain -f kernel/Dockerfile --output type=local,dest=out .
+          set -o pipefail
+          docker build --progress=plain -f kernel/Dockerfile --output type=local,dest=out . 2>&1 | tee docker-build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # The job log is long; lift the real error into an annotation.
+            tail -n 25 docker-build.log | tr '\n' '|' | cut -c1-1500 | while read -r line; do
+              echo "::error title=kernel build failed::$line"
+            done
+            exit "$rc"
+          fi
           ls -l out
       - name: Check 16 KiB ELF alignment
         run: python3 scripts/check-elf-align.py out/libpdof-*.so
