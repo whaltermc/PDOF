@@ -208,6 +208,7 @@ chroot_run "rm -rf /tmp/* /var/cache/pacman/pkg/* /home/builder /root/.bash_hist
 rm -rf "$ROOT/var/lib/systemd/random-seed"
 cleanup
 
+log "Tree size: $(du -sh "$ROOT" | cut -f1), $(find "$ROOT" | wc -l) files"
 log "Packing ${IMAGE_SIZE_MB} MiB ext4 image"
 rm -f "$IMG"
 truncate -s "${IMAGE_SIZE_MB}M" "$IMG"
