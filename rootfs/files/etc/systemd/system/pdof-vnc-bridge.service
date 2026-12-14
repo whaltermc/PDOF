@@ -1,0 +1,13 @@
+[Unit]
+Description=PDOF VNC bridge (wayvnc <-> UML ssl2)
+After=dev-ttyS2.device
+Wants=dev-ttyS2.device
+
+[Service]
+ExecStart=/usr/lib/pdof/pdof-vnc-bridge -s /run/pdof/vnc.sock -d /dev/ttyS2
+Restart=always
+RestartSec=1
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

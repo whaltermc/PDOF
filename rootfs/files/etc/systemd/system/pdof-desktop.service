@@ -1,0 +1,30 @@
+[Unit]
+Description=PDOF desktop (Hyprland + ii shell + wayvnc)
+After=pdof-power.service pdof-vnc-bridge.service systemd-user-sessions.service
+Wants=pdof-power.service pdof-vnc-bridge.service
+
+[Service]
+Type=simple
+User=pdof
+Group=pdof
+PAMName=login
+TTYPath=/dev/tty1
+Environment=HOME=/home/pdof
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_SESSION_CLASS=user
+Environment=XDG_SESSION_DESKTOP=Hyprland
+Environment=PDOF_DPI=420
+ExecStart=/usr/lib/pdof/pdof-start-desktop
+# The smoke test and the app wait for PDOF_DESKTOP_READY on the kernel
+# console (UML con0). The default journal/tty1 output never reaches it:
+# the script's log() goes to stderr, and the journal is not forwarded to
+# the console by default. journal+console reaches both.
+StandardOutput=journal+console
+StandardError=journal+console
+Restart=always
+RestartSec=3
+# The guest has one job: keep the desktop up.
+KillMode=mixed
+
+[Install]
+WantedBy=graphical.target

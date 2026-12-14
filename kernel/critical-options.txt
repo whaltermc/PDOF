@@ -1,0 +1,47 @@
+# Options that must resolve to =y in the final .config of every PDOF kernel.
+# A silent Kconfig demotion (an unmet dependency) would ship a kernel that
+# cannot run the desktop, so the build fails instead.
+# The page-size option is checked separately, per variant.
+
+# UML itself
+CONFIG_UML_NET_VECTOR
+CONFIG_BLK_DEV_UBD
+CONFIG_HOSTFS
+
+# Storage and root
+CONFIG_EXT4_FS
+CONFIG_EXT4_FS_SECURITY
+CONFIG_DEVTMPFS
+CONFIG_TMPFS
+CONFIG_FUSE_FS
+
+# Namespaces, cgroups, security
+CONFIG_NAMESPACES
+CONFIG_USER_NS
+CONFIG_PID_NS
+CONFIG_NET_NS
+CONFIG_CGROUPS
+CONFIG_SECCOMP
+
+# Sockets
+CONFIG_UNIX
+CONFIG_INET
+
+# Input
+CONFIG_INPUT
+CONFIG_INPUT_EVDEV
+CONFIG_INPUT_UINPUT
+
+# Graphics: Hyprland needs a DRM device
+CONFIG_UML_DMA_EMULATION
+CONFIG_DRM
+CONFIG_DRM_VKMS
+CONFIG_DRM_VGEM
+CONFIG_FB
+
+# Sound subsystem (no codec device; PipeWire runs in dummy mode).
+# SOUND depends on HAS_IOMEM, which needs the emulated MMIO accessors.
+CONFIG_UML_IOMEM_EMULATION
+CONFIG_SOUND
+CONFIG_SND
+CONFIG_SND_PCM

@@ -1,0 +1,27 @@
+#!/bin/sh
+# PDOF guest power channel: listens on /dev/ttyS1 (UML ssl1) for one-line
+# commands from the supervisor.
+#
+#   poweroff   - clean shutdown (the supervisor's stop path)
+#   reboot     - restart the guest
+#   ping       - reply "pong" so a future host tool can measure liveness
+set -u
+
+TTY="${PDOF_POWER_TTY:-/dev/ttyS1}"
+[ -c "$TTY" ] || exit 0
+
+stty -F "$TTY" raw -echo 115200 2>/dev/null || true
+
+while true; do
+	if ! read -r line < "$TTY"; then
+		sleep 1
+		continue
+	fi
+	case "$line" in
+		poweroff) echo "pdof-power: poweroff" > /dev/kmsg 2>/dev/null; sync; poweroff ;;
+		reboot)   echo "pdof-power: reboot" > /dev/kmsg 2>/dev/null; sync; reboot ;;
+		ping)     printf 'pong\n' > "$TTY" ;;
+		"")       : ;;
+		*)        echo "pdof-power: unknown '$line'" > /dev/kmsg 2>/dev/null ;;
+	esac
+done

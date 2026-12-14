@@ -1,0 +1,10 @@
+.git
+.cache
+.gradle
+app/build
+build
+dist
+out
+node_modules
+podroid
+dotfiles

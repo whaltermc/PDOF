@@ -1,0 +1,12 @@
+[Unit]
+Description=PDOF power channel (UML ssl1)
+After=dev-ttyS1.device
+Wants=dev-ttyS1.device
+
+[Service]
+ExecStart=/usr/lib/pdof/pdof-power
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
