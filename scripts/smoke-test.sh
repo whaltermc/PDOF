@@ -9,7 +9,7 @@
 #                         dist/rootfs/pdof-root.ext4 \
 #                         native/pdof-uml
 #
-# Env: BOOT_TIMEOUT (seconds, default 300), RAM_MB (default 2048), CPUS (2)
+# Env: BOOT_TIMEOUT (seconds, default 900), RAM_MB (default 2048), CPUS (2)
 set -euo pipefail
 
 KERNEL="${1:?kernel path}"
@@ -23,6 +23,11 @@ CPUS="${CPUS:-2}"
 WORK="$(mktemp -d /tmp/pdof-smoke.XXXXXX)"
 LOG="$WORK/console.log"
 mkdir -p "$WORK/uml-tmp"
+# The guest mounts hostfs=$WORK/hostfs at /mnt/pdof-share and writes the
+# desktop/Hyprland/wayvnc logs under logs/ there. The directory must exist
+# on the host first, or the mount fails and those logs stay in the guest
+# image where the uploaded smoke-logs artifact can never see them.
+mkdir -p "$WORK/hostfs/logs"
 
 echo "workdir: $WORK"
 echo "kernel:  $KERNEL"

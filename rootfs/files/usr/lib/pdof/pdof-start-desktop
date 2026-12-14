@@ -115,16 +115,49 @@ bind = SUPER, down, movefocus, d
 EOF
 fi
 
+WAYVNC_PID=""
+VNC_UNIX=0
 start_vnc() {
+	# A stale socket from a previous attempt (Restart=always re-runs this
+	# script in the same boot) makes wayvnc fail to bind; remove it first.
+	rm -f /run/pdof/vnc.sock
 	# Unix socket first: no RFB authentication is needed on it.
 	if wayvnc --help 2>&1 | grep -q -- "--unix-socket"; then
+		VNC_UNIX=1
 		wayvnc --unix-socket --address=/run/pdof/vnc.sock \
 			--config=/etc/pdof/wayvnc.conf >>"$LOG_DIR/wayvnc.log" 2>&1 &
 	else
 		# Older wayvnc: loopback TCP, auth disabled by the config.
+		VNC_UNIX=0
 		wayvnc --address=127.0.0.1 --port=5900 --config=/etc/pdof/wayvnc.conf \
 			>>"$LOG_DIR/wayvnc.log" 2>&1 &
 	fi
+	WAYVNC_PID=$!
+}
+
+wait_for_vnc() {
+	# Ready means wayvnc is actually listening, not merely started: never
+	# announce PDOF_DESKTOP_READY before this passes.
+	i=0
+	while [ $i -lt 20 ]; do
+		if [ -z "${WAYVNC_PID:-}" ] || ! kill -0 "$WAYVNC_PID" 2>/dev/null; then
+			return 1
+		fi
+		if [ "$VNC_UNIX" = 1 ]; then
+			if [ -S /run/pdof/vnc.sock ]; then
+				return 0
+			fi
+		elif command -v ss >/dev/null && ss -ltn 2>/dev/null | grep -q ":5900 "; then
+			return 0
+		elif [ $i -ge 4 ] && [ "$VNC_UNIX" = 0 ]; then
+			# TCP fallback without ss: a wayvnc still alive after
+			# startup is the best portable signal available.
+			return 0
+		fi
+		i=$((i + 1))
+		sleep 0.5
+	done
+	return 1
 }
 
 wait_for_wayland() {
@@ -144,6 +177,12 @@ wait_for_wayland() {
 
 announce() {
 	log "PDOF_DESKTOP_READY compositor=$1 renderer=pixman"
+	# The reliable console path is log() -> stderr -> journal+console in
+	# pdof-desktop.service. /dev/kmsg needs CAP_SYSLOG, which the
+	# unprivileged pdof user does not have (root-written PDOF_INIT_OK in
+	# pdof-init does reach the console), and /dev/console may refuse too;
+	# both writes stay as best-effort extras, never the only channel.
+	echo "PDOF_DESKTOP_READY compositor=$1" > /dev/console 2>/dev/null || true
 	echo "PDOF_DESKTOP_READY compositor=$1" > /dev/kmsg 2>/dev/null || true
 }
 
@@ -154,22 +193,28 @@ if command -v Hyprland >/dev/null; then
 	HYPR=$!
 	if wait_for_wayland "$HYPR"; then
 		start_vnc
-		sleep 2
-		announce hyprland-drm
-		wait "$HYPR"
-		exit 0
+		if wait_for_vnc; then
+			announce hyprland-drm
+			wait "$HYPR"
+			exit 0
+		fi
+		log "wayvnc did not start listening; killing the DRM compositor"
+		kill "$WAYVNC_PID" 2>/dev/null
 	fi
-	log "Hyprland did not create a Wayland socket on DRM; trying the headless backend"
+	log "Hyprland on DRM did not reach a usable desktop; trying the headless backend"
 	kill "$HYPR" 2>/dev/null
 	WLR_BACKENDS=headless Hyprland --config "$HYPR_CONF" \
 		>>"$LOG_DIR/hyprland-headless.log" 2>&1 &
 	HYPR=$!
 	if wait_for_wayland "$HYPR"; then
 		start_vnc
-		sleep 2
-		announce hyprland-headless
-		wait "$HYPR"
-		exit 0
+		if wait_for_vnc; then
+			announce hyprland-headless
+			wait "$HYPR"
+			exit 0
+		fi
+		log "wayvnc did not start listening; killing the headless compositor"
+		kill "$WAYVNC_PID" 2>/dev/null
 	fi
 	log "Hyprland also failed on the headless backend"
 	kill "$HYPR" 2>/dev/null
@@ -185,10 +230,13 @@ if command -v sway >/dev/null; then
 	SWAY=$!
 	if wait_for_wayland "$SWAY"; then
 		start_vnc
-		sleep 2
-		announce sway-pixman
-		wait "$SWAY"
-		exit 0
+		if wait_for_vnc; then
+			announce sway-pixman
+			wait "$SWAY"
+			exit 0
+		fi
+		log "wayvnc did not start listening; killing sway"
+		kill "$WAYVNC_PID" 2>/dev/null
 	fi
 	kill "$SWAY" 2>/dev/null
 fi

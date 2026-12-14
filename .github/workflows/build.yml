@@ -161,10 +161,12 @@ jobs:
         env:
           # The guest runs under ptrace on one CPU, so boot plus Hyprland takes
           # many minutes. A short timeout reports a failure that is only slow.
+          # sudo -E below is required: plain sudo strips BOOT_TIMEOUT, so
+          # run 49230348471 used the script's 900 s default (BOOT_SECONDS=902).
           BOOT_TIMEOUT: 1800
         run: |
           chmod +x scripts/smoke-test.sh
-          sudo bash scripts/smoke-test.sh \
+          sudo -E bash scripts/smoke-test.sh \
             dist/kernel/libpdof-uml-4k.so \
             dist/kernel/libpdof-stub-4k.so \
             dist/rootfs/pdof-root.ext4 \

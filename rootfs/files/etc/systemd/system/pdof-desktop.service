@@ -15,6 +15,12 @@ Environment=XDG_SESSION_CLASS=user
 Environment=XDG_SESSION_DESKTOP=Hyprland
 Environment=PDOF_DPI=420
 ExecStart=/usr/lib/pdof/pdof-start-desktop
+# The smoke test and the app wait for PDOF_DESKTOP_READY on the kernel
+# console (UML con0). The default journal/tty1 output never reaches it:
+# the script's log() goes to stderr, and the journal is not forwarded to
+# the console by default. journal+console reaches both.
+StandardOutput=journal+console
+StandardError=journal+console
 Restart=always
 RestartSec=3
 # The guest has one job: keep the desktop up.
