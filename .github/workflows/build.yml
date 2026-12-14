@@ -53,7 +53,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libarchive-tools e2fsprogs zstd git curl
       - name: Build the image
-        run: sudo -E bash scripts/build-rootfs.sh
+        run: |
+          set -o pipefail
+          sudo -E bash scripts/build-rootfs.sh 2>&1 | tee rootfs-build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            tail -n 25 rootfs-build.log | tr '\n' '|' | cut -c1-1500 | while read -r line; do
+              echo "::error title=rootfs build failed::$line"
+            done
+            exit "$rc"
+          fi
         env:
           IMAGE_SIZE_MB: ${{ env.IMAGE_SIZE_MB }}
       - name: Compress for transfer
