@@ -108,8 +108,17 @@ python3 "$REPO/scripts/check-elf-align.py" "$OUT"/libpdof-*.so
 log "Packaging GPL kernel sources"
 mkdir -p "$DIST/src/pdof-kernel"
 cp -r "$REPO/kernel/." "$DIST/src/pdof-kernel/"
-( cd "$CACHE" && tar -C "$CACHE" -cf - linux-um-arm64 --exclude=.git | \
-  zstd -19 -T0 -q -o "$DIST/uml-source-${full:0:12}.tar.zst" )
+# The tarball is a compliance artifact, not an input to the build. A slow or
+# failed compression must not throw away two finished kernels, so keep it
+# cheap (-3) and tolerate failure with a warning.
+SRC_TAR="$DIST/uml-source-${full:0:12}.tar.zst"
+if ( cd "$CACHE" && tar --exclude=.git -cf - linux-um-arm64 | \
+       zstd -3 -T0 -q -o "$SRC_TAR" ); then
+  log "source tarball: $(du -h "$SRC_TAR" | cut -f1)"
+else
+  log "warning: could not package the kernel source tarball"
+  rm -f "$SRC_TAR"
+fi
 cp "$TREE/COPYING" "$DIST/COPYING" 2>/dev/null || true
 
 log "Done"
