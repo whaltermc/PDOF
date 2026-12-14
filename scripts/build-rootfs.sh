@@ -233,3 +233,9 @@ EOF
 
 log "Done"
 ls -lh "$OUT"
+
+# The script runs under sudo, so dist/rootfs belongs to root. Hand it back to
+# the caller: the next step compresses and uploads the image as that user.
+if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+  chown -R "$SUDO_UID:$SUDO_GID" "$OUT" 2>/dev/null || true
+fi
