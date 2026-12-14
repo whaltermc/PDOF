@@ -27,6 +27,8 @@ mkdir -p "$WORK/uml-tmp"
 echo "workdir: $WORK"
 echo "kernel:  $KERNEL"
 echo "root:    $ROOTIMAGE"
+# Artifacts come out of the zip without the executable bit.
+chmod +x "$KERNEL" "$STUB" "$SUPERVISOR" 2>/dev/null || true
 ls -l "$KERNEL" "$STUB" "$ROOTIMAGE" || true
 
 start=$(date +%s)
@@ -72,6 +74,10 @@ echo "BOOT_SECONDS=$elapsed"
 echo "RSS_MB=$(( rss_kb / 1024 ))"
 
 cp -r "$WORK" ./smoke-logs 2>/dev/null || true
+# Under sudo the logs belong to root; the CI step uploads them as the runner.
+if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+  chown -R "$SUDO_UID:$SUDO_GID" ./smoke-logs 2>/dev/null || true
+fi
 
 # Stop the guest: the supervisor's SIGTERM path writes "poweroff" to ssl1.
 kill -TERM "$SUP" 2>/dev/null || true
