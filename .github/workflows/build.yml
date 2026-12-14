@@ -54,12 +54,14 @@ jobs:
           sudo apt-get install -y libarchive-tools e2fsprogs zstd git curl
       - name: Build the image
         run: |
-          set -o pipefail
-          sudo -E bash scripts/build-rootfs.sh 2>&1 | tee rootfs-build.log
-          rc=${PIPESTATUS[0]}
+          set +e
+          sudo -E bash scripts/build-rootfs.sh > rootfs-build.log 2>&1
+          rc=$?
           if [ "$rc" -ne 0 ]; then
-            tail -n 25 rootfs-build.log | tr '\n' '|' | cut -c1-1500 | while read -r line; do
-              echo "::error title=rootfs build failed::$line"
+            echo "=== rootfs build failed (rc=$rc), last 40 lines ==="
+            tail -n 40 rootfs-build.log
+            for f in dist/rootfs/logs/pacman-sync.log dist/rootfs/logs/pacman-install.log; do
+              [ -f "$f" ] && { echo "=== $f (tail) ==="; tail -n 20 "$f"; }
             done
             exit "$rc"
           fi
