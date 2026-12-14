@@ -1,0 +1,32 @@
+#!/bin/sh
+# PDOF guest PID 1. The kernel mounts root itself; this mounts the rest,
+# grows the disk if the app enlarged the image, exposes the shared folder,
+# then hands over to systemd.
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+mount -t proc     proc     /proc  2>/dev/null || true
+mount -t sysfs    sysfs    /sys   2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev   2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /run /tmp
+mount -t devpts   devpts   /dev/pts 2>/dev/null || true
+mount -t tmpfs    tmpfs    /run    2>/dev/null || true
+mount -t tmpfs    tmpfs    /tmp    2>/dev/null || true
+mount -t cgroup2  cgroup2  /sys/fs/cgroup 2>/dev/null || true
+
+# The app may have grown the image file; ext4 grows online.
+resize2fs /dev/ubda >/dev/null 2>&1 || true
+
+mkdir -p /run/pdof /mnt/pdof-share
+chmod 0755 /run/pdof
+# hostfs= is confined to one host directory by PDOF's kernel patch, so the
+# guest cannot reach anything else on the phone.
+mount -t hostfs hostfs /mnt/pdof-share 2>/dev/null || true
+mkdir -p /mnt/pdof-share/logs 2>/dev/null || true
+
+echo "PDOF_INIT_OK $(uname -r)" > /dev/kmsg 2>/dev/null || true
+echo "PDOF_INIT_OK $(uname -r)"
+
+exec /usr/lib/systemd/systemd

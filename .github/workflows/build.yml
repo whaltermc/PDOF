@@ -1,0 +1,145 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # A smaller image keeps CI disk and artifact use sane; the guest grows the
+  # filesystem online on first boot (pdof-init runs resize2fs).
+  IMAGE_SIZE_MB: 4096
+
+jobs:
+  kernel:
+    name: kernel (aarch64 UML, 4k + 16k)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build kernels, stubs and helpers in the pinned container
+        run: |
+          docker build -f kernel/Dockerfile --output type=local,dest=out .
+          ls -l out
+      - name: Check 16 KiB ELF alignment
+        run: python3 scripts/check-elf-align.py out/libpdof-*.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          path: |
+            out/libpdof-*.so
+            out/config-*.config
+            out/*.tar.zst
+          if-no-files-found: error
+
+  rootfs:
+    name: rootfs (Arch Linux ARM, native aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools e2fsprogs zstd git curl
+      - name: Build the image
+        run: sudo -E bash scripts/build-rootfs.sh
+        env:
+          IMAGE_SIZE_MB: ${{ env.IMAGE_SIZE_MB }}
+      - name: Compress for transfer
+        run: zstd -T0 -10 dist/rootfs/pdof-root.ext4 -o dist/rootfs/pdof-root.ext4.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rootfs
+          path: |
+            dist/rootfs/pdof-root.ext4.zst
+            dist/rootfs/pdof-root.ext4.sha256
+            dist/rootfs/manifest.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rootfs-logs
+          path: dist/rootfs/logs
+          if-no-files-found: ignore
+
+  apk:
+    name: APK (signed debug)
+    runs-on: ubuntu-24.04
+    needs: kernel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel
+          path: app/src/main/jniLibs/arm64-v8a
+      - name: Unit tests (RFB protocol, UML command line)
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+      - name: Build
+        run: ./gradlew :app:assembleDebug --no-daemon
+      - name: Verify signature and alignment
+        run: |
+          BT="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$BT/apksigner" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
+          python3 scripts/check-elf-align.py app/src/main/jniLibs/arm64-v8a/libpdof-*.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: app/build/test-results/testDebugUnitTest
+          if-no-files-found: ignore
+
+  smoke:
+    name: smoke (boot the guest on an arm64 runner)
+    runs-on: ubuntu-24.04-arm
+    needs: [kernel, rootfs]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd gcc
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel
+          path: dist/kernel
+      - uses: actions/download-artifact@v4
+        with:
+          name: rootfs
+          path: dist/rootfs
+      - name: Unpack the image
+        run: zstd -d dist/rootfs/pdof-root.ext4.zst -o dist/rootfs/pdof-root.ext4
+      - name: Build the supervisor for this host
+        run: gcc -O2 -Wall -Wextra -std=gnu11 native/pdof-uml.c -o pdof-uml
+      - name: Run the host check
+        run: |
+          gcc -O2 -Wall -Wextra -std=gnu11 native/pdof-probe.c -o pdof-probe
+          ./pdof-probe "$PWD" | tee probe.log
+          ! grep -q '^fail ' probe.log
+      - name: Boot, wait for PDOF_DESKTOP_READY
+        run: |
+          chmod +x scripts/smoke-test.sh
+          sudo bash scripts/smoke-test.sh \
+            dist/kernel/libpdof-uml-4k.so \
+            dist/kernel/libpdof-stub-4k.so \
+            dist/rootfs/pdof-root.ext4 \
+            ./pdof-uml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-logs
+          path: |
+            smoke-logs
+            probe.log
+          if-no-files-found: ignore

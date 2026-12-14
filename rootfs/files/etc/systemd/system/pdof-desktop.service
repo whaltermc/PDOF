@@ -1,0 +1,24 @@
+[Unit]
+Description=PDOF desktop (Hyprland + ii shell + wayvnc)
+After=pdof-power.service pdof-vnc-bridge.service systemd-user-sessions.service
+Wants=pdof-power.service pdof-vnc-bridge.service
+
+[Service]
+Type=simple
+User=pdof
+Group=pdof
+PAMName=login
+TTYPath=/dev/tty1
+Environment=HOME=/home/pdof
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_SESSION_CLASS=user
+Environment=XDG_SESSION_DESKTOP=Hyprland
+Environment=PDOF_DPI=420
+ExecStart=/usr/lib/pdof/pdof-start-desktop
+Restart=always
+RestartSec=3
+# The guest has one job: keep the desktop up.
+KillMode=mixed
+
+[Install]
+WantedBy=graphical.target

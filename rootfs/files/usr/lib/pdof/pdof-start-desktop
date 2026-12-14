@@ -1,0 +1,197 @@
+#!/bin/sh
+# PDOF desktop start: Hyprland with software rendering, the ii shell, and
+# wayvnc on a private socket. Runs as the pdof user (systemd User=pdof).
+#
+# Fallback chain (DECISIONS.md D10), each step logged to the shared folder:
+#   1. Hyprland on the VKMS DRM device (pixman renderer)
+#   2. Hyprland on the wlroots headless backend
+#   3. sway on the pixman renderer, shell features that need Hyprland break
+# The step that wins prints PDOF_DESKTOP_READY, which is what the app waits for.
+set -u
+
+export HOME="${HOME:-/home/pdof}"
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_CACHE_HOME="$HOME/.cache"
+export XDG_DATA_HOME="$HOME/.local/share"
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin"
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM=wayland
+export QT_WAYLAND_DISABLE_WINDOWDECORATION=1
+export GDK_BACKEND=wayland
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+# Software rendering only: there is no GPU inside UML.
+export LIBGL_ALWAYS_SOFTWARE=1
+export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+export WLR_RENDERER=pixman
+export WLR_NO_HARDWARE_CURSORS=1
+export WLR_DRM_NO_ATOMIC=1
+export HYPRLAND_NO_SD_NOTIFY=1
+
+mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" /run/pdof
+chmod 700 "$XDG_RUNTIME_DIR"
+
+LOG_DIR=/mnt/pdof-share/logs
+if ! mkdir -p "$LOG_DIR" 2>/dev/null; then
+	LOG_DIR="$HOME/.local/state/pdof/logs"
+	mkdir -p "$LOG_DIR"
+fi
+log() { echo "$(date '+%H:%M:%S') $*" | tee -a "$LOG_DIR/desktop.log" >&2; }
+
+# A fresh VNC password per boot. wayvnc on a unix socket does not ask for it
+# (DECISIONS.md D4); it is here for a future TCP mode and for diagnostics.
+if [ ! -s /run/pdof/vnc.pass ]; then
+	(umask 077; openssl rand -hex 8 > /run/pdof/vnc.pass 2>/dev/null || \
+		od -An -N8 -tx1 /dev/urandom | tr -d ' \n' > /run/pdof/vnc.pass)
+fi
+
+# ── Monitor and performance overrides ────────────────────────────────────────
+# Phone panel from the app's DPI setting; 30 fps cap; no blur, shadows or
+# heavy animation (PLAN.md Phase 4).
+OVERRIDES="$XDG_CONFIG_HOME/hypr/pdof-overrides.conf"
+mkdir -p "$XDG_CONFIG_HOME/hypr"
+DPI="${PDOF_DPI:-420}"
+WIDTH="${PDOF_WIDTH:-720}"
+HEIGHT="${PDOF_HEIGHT:-1600}"
+cat > "$OVERRIDES" <<EOF
+monitor = , ${WIDTH}x${HEIGHT}@30, 0x0, 1
+env = XCURSOR_SIZE, 24
+decoration {
+    blur {
+        enabled = false
+    }
+    shadow {
+        enabled = false
+    }
+    rounding = 8
+}
+animations {
+    enabled = true
+    bezier = pdof, 0.2, 0.0, 0.2, 1.0
+    animation = windows, 1, 2, pdof
+    animation = windowsOut, 1, 2, default, popin 90%
+    animation = fade, 1, 2, pdof
+    animation = workspaces, 1, 2, pdof
+}
+misc {
+    disable_hyprland_logo = true
+    disable_splash_rendering = true
+    vfr = false
+    vrr = 0
+    force_default_wallpaper = 0
+}
+cursor {
+    no_hardware_cursors = true
+}
+EOF
+
+# The dotfiles own ~/.config/hypr/hyprland.conf. Source our overrides when
+# their config exists and does not already do it; otherwise write a minimal
+# config that starts Hyprland and the shell.
+HYPR_CONF="$XDG_CONFIG_HOME/hypr/hyprland.conf"
+if [ -f "$HYPR_CONF" ] && ! grep -q "pdof-overrides.conf" "$HYPR_CONF"; then
+	echo "source = $OVERRIDES" >> "$HYPR_CONF"
+fi
+if [ ! -f "$HYPR_CONF" ]; then
+	cat > "$HYPR_CONF" <<EOF
+source = $OVERRIDES
+exec-once = qs -c ii
+exec-once = hyprpaper
+\$terminal = kitty
+\$menu = fuzzel
+bind = SUPER, Return, exec, \$terminal
+bind = SUPER, D, exec, \$menu
+bind = SUPER, Q, killactive
+bind = SUPER, SHIFT, E, exit
+bind = SUPER, F, fullscreen, 1
+bind = ALT, Tab, cyclenext
+bind = SUPER, 1, workspace, 1
+bind = SUPER, 2, workspace, 2
+bind = SUPER, 3, workspace, 3
+bind = SUPER, left, movefocus, l
+bind = SUPER, right, movefocus, r
+bind = SUPER, up, movefocus, u
+bind = SUPER, down, movefocus, d
+EOF
+fi
+
+start_vnc() {
+	# Unix socket first: no RFB authentication is needed on it.
+	if wayvnc --help 2>&1 | grep -q -- "--unix-socket"; then
+		wayvnc --unix-socket --address=/run/pdof/vnc.sock \
+			--config=/etc/pdof/wayvnc.conf >>"$LOG_DIR/wayvnc.log" 2>&1 &
+	else
+		# Older wayvnc: loopback TCP, auth disabled by the config.
+		wayvnc --address=127.0.0.1 --port=5900 --config=/etc/pdof/wayvnc.conf \
+			>>"$LOG_DIR/wayvnc.log" 2>&1 &
+	fi
+}
+
+wait_for_wayland() {
+	i=0
+	while [ $i -lt 60 ]; do
+		if ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1; then
+			return 0
+		fi
+		if [ -n "${1:-}" ] && ! kill -0 "$1" 2>/dev/null; then
+			return 1
+		fi
+		i=$((i + 1))
+		sleep 0.5
+	done
+	return 1
+}
+
+announce() {
+	log "PDOF_DESKTOP_READY compositor=$1 renderer=pixman"
+	echo "PDOF_DESKTOP_READY compositor=$1" > /dev/kmsg 2>/dev/null || true
+}
+
+# ── 1. Hyprland on DRM (VKMS) ────────────────────────────────────────────────
+if command -v Hyprland >/dev/null; then
+	log "starting Hyprland on the DRM device"
+	Hyprland --config "$HYPR_CONF" >>"$LOG_DIR/hyprland.log" 2>&1 &
+	HYPR=$!
+	if wait_for_wayland "$HYPR"; then
+		start_vnc
+		sleep 2
+		announce hyprland-drm
+		wait "$HYPR"
+		exit 0
+	fi
+	log "Hyprland did not create a Wayland socket on DRM; trying the headless backend"
+	kill "$HYPR" 2>/dev/null
+	WLR_BACKENDS=headless Hyprland --config "$HYPR_CONF" \
+		>>"$LOG_DIR/hyprland-headless.log" 2>&1 &
+	HYPR=$!
+	if wait_for_wayland "$HYPR"; then
+		start_vnc
+		sleep 2
+		announce hyprland-headless
+		wait "$HYPR"
+		exit 0
+	fi
+	log "Hyprland also failed on the headless backend"
+	kill "$HYPR" 2>/dev/null
+else
+	log "Hyprland is not installed"
+fi
+
+# ── 3. sway with the pixman renderer ─────────────────────────────────────────
+if command -v sway >/dev/null; then
+	log "falling back to sway; Hyprland-only shell features (blur, layer rules, hyprctl) break"
+	WLR_BACKENDS=headless WLR_RENDERER=pixman sway --unsupported-gpu \
+		>>"$LOG_DIR/sway.log" 2>&1 &
+	SWAY=$!
+	if wait_for_wayland "$SWAY"; then
+		start_vnc
+		sleep 2
+		announce sway-pixman
+		wait "$SWAY"
+		exit 0
+	fi
+	kill "$SWAY" 2>/dev/null
+fi
+
+log "no compositor started; see hyprland.log, hyprland-headless.log and sway.log"
+exit 1

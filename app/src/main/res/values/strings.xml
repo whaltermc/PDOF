@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PDOF</string>
+    <string name="app_tagline">Real Linux kernel, real desktop, no root</string>
+
+    <string name="start">Start</string>
+    <string name="stop">Stop</string>
+    <string name="restart">Restart</string>
+    <string name="viewer">Desktop</string>
+    <string name="console">Console</string>
+    <string name="setup">Setup</string>
+    <string name="diagnostics">Export diagnostics</string>
+    <string name="shared_folder">Shared folder</string>
+    <string name="start_on_boot">Start after phone boot</string>
+    <string name="rotate">Rotation</string>
+    <string name="dpi">DPI</string>
+    <string name="clipboard">Clipboard sync</string>
+    <string name="audio">Audio</string>
+    <string name="network">Network</string>
+    <string name="unavailable">Not available in this build</string>
+
+    <string name="state_idle">Idle</string>
+    <string name="state_preparing">Preparing</string>
+    <string name="state_booting">Booting kernel</string>
+    <string name="state_waiting_desktop">Waiting for desktop</string>
+    <string name="state_running">Running</string>
+    <string name="state_stopping">Stopping</string>
+    <string name="state_error">Error</string>
+
+    <string name="notif_channel">Virtual machine</string>
+    <string name="notif_running">PDOF is running the Linux kernel</string>
+    <string name="notif_stop">Stop</string>
+
+    <string name="host_check_ok">Host check passed</string>
+    <string name="host_check_failed">Host check failed: %1$s</string>
+    <string name="host_check_title">Host check</string>
+    <string name="host_check_rerun">Run again</string>
+
+    <string name="rootfs_missing">Root filesystem image is missing. Download it from Setup.</string>
+    <string name="rootfs_download">Download root filesystem (%1$s)</string>
+    <string name="rootfs_downloading">Downloading %1$d%%</string>
+    <string name="rootfs_verify">Verifying checksum</string>
+    <string name="rootfs_ready">Root filesystem ready</string>
+    <string name="rootfs_bad_checksum">Checksum mismatch. The download was removed.</string>
+
+    <string name="keys_title">Keys</string>
+    <string name="key_ctrl">Ctrl</string>
+    <string name="key_alt">Alt</string>
+    <string name="key_super">Super</string>
+    <string name="key_esc">Esc</string>
+    <string name="key_tab">Tab</string>
+    <string name="key_enter">Enter</string>
+    <string name="key_shift">Shift</string>
+    <string name="key_hide">Hide</string>
+</resources>
