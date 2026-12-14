@@ -64,7 +64,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ### Getting the root filesystem onto the phone
 
-The image is 1.5-4 GiB, which is larger than a GitHub release asset (2 GiB) and
+The image is about 6 GiB, which is larger than a GitHub release asset (2 GiB) and
 too large for the APK. Two ways:
 
 ```sh

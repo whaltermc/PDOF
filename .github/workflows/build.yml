@@ -9,7 +9,7 @@ on:
 env:
   # A smaller image keeps CI disk and artifact use sane; the guest grows the
   # filesystem online on first boot (pdof-init runs resize2fs).
-  IMAGE_SIZE_MB: 4096
+  IMAGE_SIZE_MB: 6144
 
 jobs:
   kernel:

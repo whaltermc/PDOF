@@ -191,6 +191,16 @@ printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin root --noclea
   > "$ROOT/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf"
 
 # ── 6. Pack the image ──────────────────────────────────────────────────────
+# The guest runs the kernel the app supplies, so the distribution kernel,
+# its modules, its initramfs and the firmware blobs are dead weight (over a
+# gigabyte) that would otherwise push the image past its size.
+log "Removing the guest distro kernel and firmware"
+for pkg in linux-aarch64 linux-firmware linux-firmware-whence; do
+  chroot_run "pacman -Q $pkg >/dev/null 2>&1 && pacman -Rdd --noconfirm $pkg" \
+    >> "$OUT/logs/pacman-remove.log" 2>&1 || true
+done
+rm -rf "$ROOT/usr/lib/modules" "$ROOT/boot"
+
 log "Cleaning"
 chroot_run "pacman -Scc --noconfirm" >> "$OUT/logs/pacman-clean.log" 2>&1 || true
 chroot_run "rm -rf /tmp/* /var/cache/pacman/pkg/* /home/builder /root/.bash_history" || true

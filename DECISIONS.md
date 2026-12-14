@@ -111,7 +111,9 @@ guest to Android in v1. The app's audio item is therefore shipped as
 
 ## D12 - App-side assets are downloaded, not shipped in the APK
 
-The rootfs is 1.5-2.5 GiB; an APK cannot carry it and Play limits are 2 GiB
+The rootfs is about 6 GiB (Hyprland, Qt6, Quickshell and the dotfiles; the
+guest's own distro kernel and firmware are removed because the app supplies
+the kernel); an APK cannot carry it and Play limits are 2 GiB
 with bundles. The APK ships the kernel, stub, supervisor, bridge (~20 MB) and
 downloads the rootfs image on first launch with HTTP range resume, SHA-256
 verification, and extraction to `filesDir`.

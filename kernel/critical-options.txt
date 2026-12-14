@@ -38,7 +38,6 @@ CONFIG_DRM
 CONFIG_DRM_VKMS
 CONFIG_DRM_VGEM
 CONFIG_FB
-CONFIG_FRAMEBUFFER_CONSOLE
 
 # Sound subsystem (no codec device; PipeWire runs in dummy mode).
 # SOUND depends on HAS_IOMEM, which needs the emulated MMIO accessors.
