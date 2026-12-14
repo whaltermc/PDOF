@@ -16,7 +16,7 @@ KERNEL="${1:?kernel path}"
 STUB="${2:?stub path}"
 ROOTIMAGE="${3:?root image path}"
 SUPERVISOR="${4:?pdof-uml binary}"
-BOOT_TIMEOUT="${BOOT_TIMEOUT:-300}"
+BOOT_TIMEOUT="${BOOT_TIMEOUT:-900}"
 RAM_MB="${RAM_MB:-2048}"
 CPUS="${CPUS:-2}"
 
@@ -65,7 +65,7 @@ for p in "$SUP" $(pgrep -P "$SUP" 2>/dev/null || true); do
 done
 
 echo "--- console tail ---"
-tail -n 80 "$LOG" 2>/dev/null || true
+tail -n 200 "$LOG" 2>/dev/null || true
 echo "--- supervisor ---"
 cat "$WORK/supervisor.out" 2>/dev/null || true
 

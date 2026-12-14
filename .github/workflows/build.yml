@@ -158,6 +158,10 @@ jobs:
           ./pdof-probe "$PWD" | tee probe.log
           ! grep -q '^fail ' probe.log
       - name: Boot, wait for PDOF_DESKTOP_READY
+        env:
+          # The guest runs under ptrace on one CPU, so boot plus Hyprland takes
+          # many minutes. A short timeout reports a failure that is only slow.
+          BOOT_TIMEOUT: 1800
         run: |
           chmod +x scripts/smoke-test.sh
           sudo bash scripts/smoke-test.sh \
