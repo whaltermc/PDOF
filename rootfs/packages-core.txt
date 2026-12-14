@@ -73,6 +73,7 @@ socat
 # Fonts, icons, themes
 noto-fonts
 noto-fonts-emoji
+ttf-material-symbols-variable
 ttf-jetbrains-mono-nerd
 papirus-icon-theme
 fontconfig

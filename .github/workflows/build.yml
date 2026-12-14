@@ -60,7 +60,7 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             echo "=== rootfs build failed (rc=$rc), last 40 lines ==="
             tail -n 40 rootfs-build.log
-            for f in dist/rootfs/logs/pacman-sync.log dist/rootfs/logs/pacman-install.log; do
+            for f in dist/rootfs/logs/makepkg-*.log dist/rootfs/logs/pacman-sync.log dist/rootfs/logs/pacman-install.log; do
               [ -f "$f" ] && { echo "=== $f (tail) ==="; tail -n 20 "$f"; }
             done
             exit "$rc"
