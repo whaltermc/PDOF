@@ -42,7 +42,6 @@ fish
 starship
 eza
 fuzzel
-wlogout
 swaybg
 playerctl
 cava

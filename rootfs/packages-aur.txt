@@ -1,6 +1,6 @@
 # AUR packages, built natively on the arm64 builder with makepkg.
 # These are required by the ii-p3drovfx shell (see DEPENDENCIES.md 3.6-3.8).
-matugen-bin
+matugen
 ttf-material-symbols-variable-git
 ttf-readex-pro
 ttf-rubik-vf
@@ -8,3 +8,6 @@ ttf-twemoji
 otf-space-grotesk
 adw-gtk-theme-git
 darkly-bin
+# wlogout is not in the ALARM repositories; the AUR source build works on
+# aarch64 with meson and gtk-layer-shell.
+wlogout

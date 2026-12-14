@@ -21,14 +21,14 @@ jobs:
         env:
           DOCKER_BUILDKIT: 1
         run: |
-          set -o pipefail
-          docker build --progress=plain -f kernel/Dockerfile --output type=local,dest=out . 2>&1 | tee docker-build.log
-          rc=${PIPESTATUS[0]}
+          set +e
+          docker build --progress=plain -f kernel/Dockerfile --output type=local,dest=out . > docker-build.log 2>&1
+          rc=$?
           if [ "$rc" -ne 0 ]; then
-            # The job log is long; lift the real error into an annotation.
-            tail -n 25 docker-build.log | tr '\n' '|' | cut -c1-1500 | while read -r line; do
-              echo "::error title=kernel build failed::$line"
-            done
+            echo "=== docker build failed (rc=$rc), last 60 lines ==="
+            tail -n 60 docker-build.log
+            echo "=== error lines ==="
+            grep -nE "error:|ERROR|fatal:|No such file|not found" docker-build.log | head -30
             exit "$rc"
           fi
           ls -l out

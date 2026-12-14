@@ -119,7 +119,11 @@ if [ ! -f "$ROOT/.pdof-aur-installed" ]; then
   chmod 440 "$ROOT/etc/sudoers.d/00-pdof-builder"
   for pkg in $(grep -vE '^[[:space:]]*(#|$)' "$REPO/rootfs/packages-aur.txt"); do
     log "AUR: $pkg"
-    if ! chroot_run "su builder -c 'cd /tmp && rm -rf aur && git clone --depth 1 https://aur.archlinux.org/$pkg.git aur && cd aur && makepkg -s --noconfirm'" \
+    # --ignorearch: several AUR PKGBUILDs list only x86_64 but build from
+    # portable sources (C, meson, cargo). --nocheck: their test suites are
+    # written for the maintainer's machine, not an image build. --skippgpcheck:
+    # the builder has no keyring for the maintainers' source signatures.
+    if ! chroot_run "su builder -c 'cd /tmp && rm -rf aur && git clone --depth 1 https://aur.archlinux.org/$pkg.git aur && cd aur && makepkg -s --noconfirm --nocheck --ignorearch --skippgpcheck'" \
         >> "$OUT/logs/makepkg-$pkg.log" 2>&1; then
       die "AUR build failed for $pkg (see $OUT/logs/makepkg-$pkg.log)"
     fi
