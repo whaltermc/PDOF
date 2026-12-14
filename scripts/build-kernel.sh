@@ -89,8 +89,8 @@ build_variant() {
   cp "$obj/.config" "$DIST/config-$name"
 }
 
-build_variant 4k page4k.config CONFIG_PAGE_SIZE_4KB
-build_variant 16k page16k.config CONFIG_PAGE_SIZE_16KB
+build_variant 4k page4k.config CONFIG_ARM64_4K_PAGES
+build_variant 16k page16k.config CONFIG_ARM64_16K_PAGES
 
 log "Building native helpers"
 CFLAGS_COMMON=(--target=aarch64-linux-android26 -O2 -Wall -Wextra -static

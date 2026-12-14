@@ -73,7 +73,13 @@ mkdir -p "$ROOT/dev/pts" "$ROOT/proc" "$ROOT/sys" "$ROOT/run"
 mount --bind /dev "$ROOT/dev"
 mount --bind /proc "$ROOT/proc"
 mount --bind /sys "$ROOT/sys"
-cp /etc/resolv.conf "$ROOT/etc/resolv.conf" 2>/dev/null || true
+# The chroot needs a real resolver file. ALARM ships /etc/resolv.conf as a
+# symlink to /run/systemd/resolve/..., which has no target here, and copying
+# the host file is not enough on runners where it points at a local stub.
+# Write public resolvers so pacman can reach the mirrors.
+rm -f "$ROOT/etc/resolv.conf"
+printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' \
+  > "$ROOT/etc/resolv.conf"
 
 chroot_run() {
   chroot "$ROOT" /usr/bin/env -i \

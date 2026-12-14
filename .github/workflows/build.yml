@@ -18,8 +18,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build kernels, stubs and helpers in the pinned container
+        env:
+          DOCKER_BUILDKIT: 1
         run: |
-          docker build -f kernel/Dockerfile --output type=local,dest=out .
+          docker build --progress=plain -f kernel/Dockerfile --output type=local,dest=out .
           ls -l out
       - name: Check 16 KiB ELF alignment
         run: python3 scripts/check-elf-align.py out/libpdof-*.so
